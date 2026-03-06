@@ -1,0 +1,117 @@
+# Copyright 2026 Operator Online.
+# Licensed under the Apache License, Version 2.0.
+#
+# Operator Sandbox — Multi-stage build
+# Produces a minimal Alpine-based orchestrator with language runtime images.
+#
+# Build:  docker build -f Dockerfile.operator -t operator-sandbox .
+# Run:    docker run -d -v /var/run/docker.sock:/var/run/docker.sock -p 8080:8080 operator-sandbox
+
+# ============================================================
+# Stage 1: Build the execd binary (Go)
+# ============================================================
+FROM golang:1.22-alpine AS execd-builder
+
+RUN apk add --no-cache git make
+
+WORKDIR /src
+COPY components/execd/ ./components/execd/
+COPY components/internal/ ./components/internal/
+
+WORKDIR /src/components/execd
+RUN CGO_ENABLED=0 GOOS=linux go build -ldflags="-s -w" -o /usr/local/bin/execd .
+
+# ============================================================
+# Stage 2: Build the Python server
+# ============================================================
+FROM python:3.12-alpine AS server-builder
+
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apk add --no-cache curl
+
+# Install uv for fast Python dependency management.
+RUN curl -LsSf https://astral.sh/uv/install.sh | sh
+ENV PATH="/root/.local/bin:${PATH}"
+
+WORKDIR /app
+COPY server/pyproject.toml server/uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project 2>/dev/null || \
+    uv pip install --system -r pyproject.toml 2>/dev/null || true
+
+COPY server/src ./src
+COPY server/LICENSE server/README.md ./
+COPY server/example.config.toml ./
+
+RUN uv pip install --no-deps --editable . 2>/dev/null || true
+
+# ============================================================
+# Stage 3: Final runtime image
+# ============================================================
+FROM python:3.12-alpine AS runtime
+
+LABEL maintainer="Operator Online <eng@operator.onl>"
+LABEL org.opencontainers.image.title="Operator Sandbox"
+LABEL org.opencontainers.image.description="Secure, isolated code execution for AI agents"
+LABEL org.opencontainers.image.source="https://github.com/operatoronline/go-sandbox"
+LABEL org.opencontainers.image.license="Apache-2.0"
+
+# Install Docker CLI (for managing sandbox containers).
+RUN apk add --no-cache \
+    docker-cli \
+    curl \
+    tini \
+    && rm -rf /var/cache/apk/*
+
+# Copy execd binary.
+COPY --from=execd-builder /usr/local/bin/execd /usr/local/bin/execd
+
+# Copy server application.
+COPY --from=server-builder /app /app
+
+# Copy default configuration.
+COPY server/example.config.toml /etc/operator-sandbox/config.toml
+
+ENV PATH="/app/.venv/bin:${PATH}" \
+    SANDBOX_CONFIG_PATH=/etc/operator-sandbox/config.toml \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+WORKDIR /app
+
+# Health check: verify the API server is responding.
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -f http://localhost:8080/health || exit 1
+
+EXPOSE 8080
+
+# Use tini as PID 1 for proper signal handling.
+ENTRYPOINT ["tini", "--"]
+CMD ["opensandbox-server", "--config", "/etc/operator-sandbox/config.toml"]
+
+# ============================================================
+# Notes on gVisor integration:
+#
+# To enable gVisor (runsc) isolation, the HOST must have gVisor installed.
+# This container manages sandbox containers via the Docker socket —
+# gVisor runs at the host level, not inside this container.
+#
+# 1. Install gVisor on the host:
+#    curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+#    echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list
+#    sudo apt-get update && sudo apt-get install -y runsc
+#
+# 2. Configure Docker to use runsc:
+#    Add to /etc/docker/daemon.json:
+#    {
+#      "runtimes": {
+#        "runsc": { "path": "/usr/bin/runsc" }
+#      }
+#    }
+#
+# 3. Set DOCKER_RUNTIME=runsc or configure in config.toml:
+#    [docker]
+#    runtime = "runsc"
+# ============================================================
